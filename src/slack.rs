@@ -318,36 +318,21 @@ pub async fn handle_slack_message(state: &AppState, ev: &SlackMessageEvent) -> R
         push_line(&mut discord_text, url);
     }
 
-    // Files: download with the bot token and re-upload; ones too large (or
-    // unavailable) become a line linking back to Slack instead of vanishing.
-    let mut files = Vec::new();
-    let mut notices = Vec::new();
-    if let Some(fs) = content.and_then(|c| c.files.as_ref()) {
-        for sf in fs {
-            let name = sf.name.clone().unwrap_or_else(|| "file".to_string());
-            let link = sf
-                .permalink
-                .as_ref()
-                .map(|u| format!("[{name}](<{u}>)"))
-                .unwrap_or_else(|| name.clone());
-            let Some(url) = sf.url_private.as_ref() else {
-                notices.push(format!("📎 {link} (not available to the relay)"));
-                continue;
-            };
-            let token = token_value(&state.slack_bot_token);
-            match media::download_slack_file(url.as_str(), &name, &token).await {
-                Ok(media::Download::File(f)) => files.push(f),
-                Ok(media::Download::TooLarge(size)) => notices.push(format!(
-                    "📎 {link} (too large to mirror, {}; open in Slack)",
-                    media::human_size(size)
-                )),
-                Err(e) => {
-                    tracing::warn!(error = ?e, "slack file download failed");
-                    notices.push(format!("📎 {link} (couldn't be mirrored)"));
-                }
-            }
-        }
-    }
+    // Files, the message's own then those of the messages it quotes: download
+    // with the bot token and re-upload; ones too large (or unavailable) become
+    // a line linking back to Slack instead of vanishing.
+    let mut refs: Vec<FileRef> = content
+        .and_then(|c| c.files.as_ref())
+        .into_iter()
+        .flatten()
+        .map(|sf| FileRef {
+            name: sf.name.clone().unwrap_or_else(|| "file".to_string()),
+            url_private: sf.url_private.as_ref().map(|u| u.to_string()),
+            permalink: sf.permalink.as_ref().map(|u| u.to_string()),
+        })
+        .collect();
+    refs.extend(crate::quote::files(state, &embeds.quotes).await);
+    let (files, notices) = download_files(state, &refs).await;
     for notice in notices {
         push_line(&mut discord_text, &notice);
     }
@@ -420,6 +405,53 @@ pub async fn handle_slack_message(state: &AppState, ev: &SlackMessageEvent) -> R
 }
 
 /// Append `line` on its own line (nothing if it's empty).
+/// A Slack file to mirror.
+pub(crate) struct FileRef {
+    pub name: String,
+    pub url_private: Option<String>,
+    pub permalink: Option<String>,
+}
+
+/// Discord takes at most this many attachments on one message.
+const DISCORD_MAX_FILES: usize = 10;
+
+/// Download Slack files for re-upload to Discord. Those that can't be (too
+/// large, inaccessible, past Discord's attachment cap) come back as notice
+/// lines linking to Slack.
+async fn download_files(state: &AppState, refs: &[FileRef]) -> (Vec<DownloadedFile>, Vec<String>) {
+    let mut files = Vec::new();
+    let mut notices = Vec::new();
+    let token = token_value(&state.slack_bot_token);
+    for r in refs {
+        let name = &r.name;
+        let link = r
+            .permalink
+            .as_ref()
+            .map(|u| format!("[{name}](<{u}>)"))
+            .unwrap_or_else(|| name.clone());
+        let Some(url) = r.url_private.as_ref() else {
+            notices.push(format!("📎 {link} (not available to the relay)"));
+            continue;
+        };
+        if files.len() == DISCORD_MAX_FILES {
+            notices.push(format!("📎 {link} (past Discord's {DISCORD_MAX_FILES} attachments; open in Slack)"));
+            continue;
+        }
+        match media::download_slack_file(url, name, &token).await {
+            Ok(media::Download::File(f)) => files.push(f),
+            Ok(media::Download::TooLarge(size)) => notices.push(format!(
+                "📎 {link} (too large to mirror, {}; open in Slack)",
+                media::human_size(size)
+            )),
+            Err(e) => {
+                tracing::warn!(error = ?e, "slack file download failed");
+                notices.push(format!("📎 {link} (couldn't be mirrored)"));
+            }
+        }
+    }
+    (files, notices)
+}
+
 fn push_line(text: &mut String, line: &str) {
     if line.is_empty() {
         return;

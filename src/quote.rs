@@ -6,6 +6,9 @@
 //! link nobody there can open. slack-morphism's attachment model drops the
 //! author and origin fields, so the message is re-read from the raw Web API.
 //!
+//! Files on a quoted message are listed by name in the quote and mirrored as
+//! attachments of the Discord message.
+//!
 //! The same read finds pictures that only exist as image blocks, such as GIFs
 //! from Slack's picker: they have no text and no file to mirror.
 
@@ -16,6 +19,7 @@ use serde::Deserialize;
 use slack_morphism::prelude::*;
 
 use crate::relay::AppState;
+use crate::slack::FileRef;
 
 /// One quoted message, as Slack's unfurl/share attachment describes it.
 #[derive(Debug, Default, Deserialize)]
@@ -41,7 +45,10 @@ pub struct Quoted {
 
 #[derive(Debug, Default, Deserialize)]
 struct QuotedFile {
+    id: Option<String>,
     name: Option<String>,
+    url_private: Option<String>,
+    permalink: Option<String>,
 }
 
 /// What a message carries outside its text and files.
@@ -221,6 +228,54 @@ pub async fn render(state: &AppState, quotes: &[Quoted]) -> String {
     blocks.join("\n")
 }
 
+/// The files of the quoted messages, to mirror as attachments. A file listed
+/// without its download url is looked up with `files.info` (best effort: it
+/// stays listed by name in the quote either way).
+pub async fn files(state: &AppState, quotes: &[Quoted]) -> Vec<FileRef> {
+    let mut refs = Vec::new();
+    for f in quotes.iter().flat_map(|q| &q.files) {
+        let mut r = FileRef {
+            name: f.name.clone().unwrap_or_else(|| "file".to_string()),
+            url_private: f.url_private.clone(),
+            permalink: f.permalink.clone(),
+        };
+        if r.url_private.is_none() {
+            let Some(id) = &f.id else { continue };
+            match file_info(state, id).await {
+                Ok(info) => {
+                    r.url_private = info["url_private"].as_str().map(str::to_string);
+                    r.permalink = r.permalink.or_else(|| info["permalink"].as_str().map(str::to_string));
+                    if let Some(name) = info["name"].as_str() {
+                        r.name = name.to_string();
+                    }
+                }
+                Err(e) => tracing::debug!(%id, error = ?e, "files.info failed for a quoted file"),
+            }
+        }
+        if r.url_private.is_some() {
+            refs.push(r);
+        }
+    }
+    refs
+}
+
+async fn file_info(state: &AppState, id: &str) -> Result<serde_json::Value> {
+    let token = state.slack_bot_token.token_value.value().clone();
+    let resp: serde_json::Value = state
+        .http
+        .get("https://slack.com/api/files.info")
+        .bearer_auth(token)
+        .query(&[("file", id)])
+        .send()
+        .await?
+        .json()
+        .await?;
+    if resp["ok"] != true {
+        anyhow::bail!("files.info: {}", resp["error"]);
+    }
+    Ok(resp["file"].clone())
+}
+
 // `…/archives/C0123/p1700000000000100` → channel C0123, ts 1700000000.000100.
 static PERMALINK: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"/archives/([A-Z0-9]+)/p(\d{10})(\d{6})").unwrap());
@@ -381,6 +436,22 @@ mod tests {
             ],
         });
         assert!(images_in(&msg).is_empty());
+    }
+
+    #[test]
+    fn quoted_files_parse() {
+        let raw = serde_json::json!({
+            "is_msg_unfurl": true, "is_reply_unfurl": true, "author_id": "U1",
+            "files": [{
+                "id": "F1", "name": "shot.png",
+                "url_private": "https://files.slack.com/files-pri/T1-F1/shot.png",
+                "permalink": "https://x.slack.com/files/U1/F1/shot.png",
+            }, { "id": "F2" }],
+        });
+        let q: Quoted = serde_json::from_value(raw).unwrap();
+        assert_eq!(q.files.len(), 2);
+        assert_eq!(q.files[0].url_private.as_deref(), Some("https://files.slack.com/files-pri/T1-F1/shot.png"));
+        assert_eq!(q.files[1].id.as_deref(), Some("F2"));
     }
 
     #[test]
