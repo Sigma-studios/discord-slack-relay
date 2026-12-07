@@ -326,12 +326,15 @@ pub async fn handle_slack_message(state: &AppState, ev: &SlackMessageEvent) -> R
         .into_iter()
         .flatten()
         .map(|sf| FileRef {
+            id: Some(sf.id.to_string()),
             name: sf.name.clone().unwrap_or_else(|| "file".to_string()),
             url_private: sf.url_private.as_ref().map(|u| u.to_string()),
             permalink: sf.permalink.as_ref().map(|u| u.to_string()),
         })
         .collect();
-    refs.extend(crate::quote::files(state, &embeds.quotes).await);
+    let quoted_files = crate::quote::files(state, &embeds.quotes).await;
+    let quoted_ids: Vec<String> = quoted_files.iter().filter_map(|r| r.id.clone()).collect();
+    refs.extend(quoted_files);
     let (files, notices) = download_files(state, &refs).await;
     for notice in notices {
         push_line(&mut discord_text, &notice);
@@ -401,12 +404,14 @@ pub async fn handle_slack_message(state: &AppState, ev: &SlackMessageEvent) -> R
         .map(|id| DiscordMsgRef { message_id: *id, thread_id: None })
         .collect();
     state.db.set_extras(&channel_id, &ts, ROLE_BROADCAST, &broadcast).await?;
+    state.db.add_quote_files(&channel_id, &ts, &quoted_ids).await?;
     Ok(())
 }
 
 /// Append `line` on its own line (nothing if it's empty).
 /// A Slack file to mirror.
 pub(crate) struct FileRef {
+    pub id: Option<String>,
     pub name: String,
     pub url_private: Option<String>,
     pub permalink: Option<String>,
@@ -569,12 +574,36 @@ async fn handle_slack_edit(state: &AppState, channel_id: &str, ev: &SlackMessage
     let kept = crate::discord::sync_edit(state, &pair, &parts, &content, &reaction_line).await?;
     state.db.set_extras(channel_id, &ts, ROLE_PART, &kept[1..]).await?;
 
+    // Slack usually adds a quote in an edit right after the post: attach the
+    // files of quoted messages not handled yet, where the message's own files
+    // are (its last part).
+    let done = state.db.quote_file_ids(channel_id, &ts).await?;
+    let new_refs: Vec<FileRef> = crate::quote::files(state, &embeds.quotes)
+        .await
+        .into_iter()
+        .filter(|r| r.id.as_ref().is_some_and(|id| !done.contains(id)))
+        .collect();
+    let (new_files, notices) = download_files(state, &new_refs).await;
+    for notice in &notices {
+        tracing::warn!(%channel_id, %ts, %notice, "quoted file not mirrored");
+    }
+    let mut attach_to: Vec<DiscordMsgRef> = kept.last().copied().into_iter().collect();
+
     // The main-channel copy of an "also send to channel" reply follows too.
     let broadcast = state.db.extras(channel_id, &ts, ROLE_BROADCAST).await?;
     if !broadcast.is_empty() {
         let kept = crate::discord::sync_edit(state, &pair, &broadcast, &broadcast_text(&content), &reaction_line).await?;
         state.db.set_extras(channel_id, &ts, ROLE_BROADCAST, &kept).await?;
+        attach_to.extend(kept.last().copied());
     }
+    if !new_files.is_empty() {
+        for msg in attach_to {
+            crate::discord::add_files(state, &pair, msg, &new_files).await?;
+        }
+        tracing::debug!(%channel_id, %ts, files = new_files.len(), "attached quoted files to the discord copy");
+    }
+    let new_ids: Vec<String> = new_refs.into_iter().filter_map(|r| r.id).collect();
+    state.db.add_quote_files(channel_id, &ts, &new_ids).await?;
     tracing::debug!(%channel_id, %ts, "mirrored slack edit to discord");
     Ok(())
 }

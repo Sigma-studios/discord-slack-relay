@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use secrecy::ExposeSecret;
 use serenity::all::{
     ChannelType, CreateAllowedMentions, CreateAttachment, CreateChannel, CreateThread,
-    CreateMessage, CreateWebhook, EditChannel, EditMessage, EditWebhookMessage, ExecuteWebhook, GetMessages,
+    CreateMessage, CreateWebhook, EditAttachments, EditChannel, EditMessage, EditWebhookMessage, ExecuteWebhook, GetMessages,
     GuildId, MessageFlags, MessageType, Webhook,
 };
 use serenity::async_trait;
@@ -205,6 +205,34 @@ pub async fn edit_on_discord(
         .edit_message(&state.discord, MessageId::new(message_id), builder)
         .await
         .context("edit webhook message")?;
+    Ok(())
+}
+
+/// Add files to a webhook message we posted, keeping the ones it has.
+pub async fn add_files(
+    state: &AppState,
+    pair: &ChannelPair,
+    msg: DiscordMsgRef,
+    files: &[media::DownloadedFile],
+) -> Result<()> {
+    let webhook = pair_webhook(state, pair).await?;
+    let thread = msg.thread_id.map(ChannelId::new);
+    let existing = webhook
+        .get_message(&state.discord, thread, MessageId::new(msg.message_id))
+        .await
+        .context("get webhook message")?;
+    let mut attachments = EditAttachments::keep_all(&existing);
+    for f in files {
+        attachments = attachments.add(CreateAttachment::bytes(f.bytes.clone(), f.filename.clone()));
+    }
+    let mut builder = EditWebhookMessage::new().attachments(attachments);
+    if let Some(tid) = thread {
+        builder = builder.in_thread(tid);
+    }
+    webhook
+        .edit_message(&state.discord, MessageId::new(msg.message_id), builder)
+        .await
+        .context("add files to webhook message")?;
     Ok(())
 }
 

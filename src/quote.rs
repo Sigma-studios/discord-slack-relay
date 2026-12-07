@@ -235,12 +235,12 @@ pub async fn files(state: &AppState, quotes: &[Quoted]) -> Vec<FileRef> {
     let mut refs = Vec::new();
     for f in quotes.iter().flat_map(|q| &q.files) {
         let mut r = FileRef {
+            id: f.id.clone(),
             name: f.name.clone().unwrap_or_else(|| "file".to_string()),
             url_private: f.url_private.clone(),
             permalink: f.permalink.clone(),
         };
-        if r.url_private.is_none() {
-            let Some(id) = &f.id else { continue };
+        if let (None, Some(id)) = (&r.url_private, &f.id) {
             match file_info(state, id).await {
                 Ok(info) => {
                     r.url_private = info["url_private"].as_str().map(str::to_string);
@@ -249,12 +249,10 @@ pub async fn files(state: &AppState, quotes: &[Quoted]) -> Vec<FileRef> {
                         r.name = name.to_string();
                     }
                 }
-                Err(e) => tracing::debug!(%id, error = ?e, "files.info failed for a quoted file"),
+                Err(e) => tracing::warn!(%id, error = ?e, "files.info failed for a quoted file"),
             }
         }
-        if r.url_private.is_some() {
-            refs.push(r);
-        }
+        refs.push(r);
     }
     refs
 }

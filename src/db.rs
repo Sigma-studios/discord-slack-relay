@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use anyhow::Result;
 use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::SqlitePool;
@@ -167,7 +169,7 @@ impl Db {
     }
 
     pub async fn delete_message_mapping(&self, slack_channel_id: &str, slack_ts: &str) -> Result<()> {
-        for table in ["messages", "message_extras", "reaction_lines"] {
+        for table in ["messages", "message_extras", "reaction_lines", "quote_files"] {
             sqlx::query(&format!("DELETE FROM {table} WHERE slack_channel_id = ? AND slack_ts = ?"))
                 .bind(slack_channel_id)
                 .bind(slack_ts)
@@ -314,6 +316,30 @@ impl Db {
                 })
             })
             .collect()
+    }
+
+    /// Quoted files already handled for a mirrored Slack message.
+    pub async fn quote_file_ids(&self, slack_channel_id: &str, slack_ts: &str) -> Result<HashSet<String>> {
+        let ids = sqlx::query_scalar::<_, String>(
+            "SELECT file_id FROM quote_files WHERE slack_channel_id = ? AND slack_ts = ?",
+        )
+        .bind(slack_channel_id)
+        .bind(slack_ts)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids.into_iter().collect())
+    }
+
+    pub async fn add_quote_files(&self, slack_channel_id: &str, slack_ts: &str, file_ids: &[String]) -> Result<()> {
+        for id in file_ids {
+            sqlx::query("INSERT OR IGNORE INTO quote_files (slack_channel_id, slack_ts, file_id) VALUES (?, ?, ?)")
+                .bind(slack_channel_id)
+                .bind(slack_ts)
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
     }
 
     pub async fn set_slack_file_ids(&self, slack_channel_id: &str, slack_ts: &str, file_ids: &[String]) -> Result<()> {
